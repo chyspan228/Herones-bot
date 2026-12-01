@@ -6,6 +6,7 @@ import os
 import re
 import threading
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -71,6 +72,9 @@ OWNER_ID = int(os.environ.get("OWNER_ID") or os.environ.get("OWNER") or 0)
 if not TOKEN or not OWNER_ID:
     raise SystemExit("Заполни BOT_TOKEN и OWNER_ID в .env")
 
+# часовой пояс для даты выкладывания результатов (3 = МСК)
+TZ = timezone(timedelta(hours=float(os.environ.get("MATCH_TZ_OFFSET") or 3)))
+
 # облачная копия данных (необязательно): секретный Gist на GitHub
 GIST_TOKEN = os.environ.get("GIST_TOKEN") or ""
 GIST_ID = os.environ.get("GIST_ID") or ""
@@ -84,6 +88,7 @@ DEFAULT_DB = {
     "tours": 7,
     "played": {},  # "тур:a:b" -> True (старые отметки без счёта)
     "results": {},  # "тур:a:b" -> [голы a, голы b]
+    "dates": {},  # "тур:a:b" -> дата, когда админ внёс счёт (ДД.ММ.ГГГГ)
 }
 
 
@@ -291,7 +296,7 @@ async def send_schedule(update: Update):
 
 
 def clear_played_for_slot(i):
-    for store in (db["played"], db["results"]):
+    for store in (db["played"], db["results"], db["dates"]):
         for key in list(store.keys()):
             _, a, b = map(int, key.split(":"))
             if a == i or b == i:
@@ -361,7 +366,12 @@ def tours_with_results():
 
 
 def tour_scores_text(t):
-    out = [f"<b>⚽ Счёт матчей — {t + 1} тур</b>", ""]
+    out = []
+    dates = [db["dates"][pkey(t, a, b)] for a, b in pairings(t) if pkey(t, a, b) in db["dates"]]
+    if dates:
+        first = min(dates, key=lambda d: datetime.strptime(d, "%d.%m.%Y"))
+        out.append(f"<b>{first}</b>")
+    out += [f"<b>{t + 1} тур</b>", ""]
     for a, b in pairings(t):
         res = get_result(pkey(t, a, b))
         if not res:
@@ -653,6 +663,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         a, b = pairings(t)[i]
         key = pkey(t, a, b)
         db["results"].pop(key, None)
+        db["dates"].pop(key, None)
         db["played"].pop(key, None)
         save()
         ud.pop("pending", None)
@@ -765,6 +776,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         a, b = pairings(t)[i]
         key = pkey(t, a, b)
         db["results"][key] = [ga, gb]
+        db["dates"].setdefault(key, datetime.now(TZ).strftime("%d.%m.%Y"))
         db["played"].pop(key, None)
         save()
         ud.pop("pending", None)
