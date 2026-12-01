@@ -350,6 +350,47 @@ def table_text():
     )
 
 
+# ---------- счёт матчей (виден всем) ----------
+def tours_with_results():
+    ts = set()
+    for key in db["results"]:
+        t = int(key.split(":")[0])
+        if t < db["tours"]:
+            ts.add(t)
+    return sorted(ts)
+
+
+def tour_scores_text(t):
+    out = [f"<b>⚽ Счёт матчей — {t + 1} тур</b>", ""]
+    for a, b in pairings(t):
+        res = get_result(pkey(t, a, b))
+        if not res:
+            continue
+        ga, gb = res
+        out.append(f"{esc(team_name(a))} {ga} — {gb} {esc(team_name(b))}")
+        if ga == gb:
+            out.append("❗️ — Ничья")
+        else:
+            win = a if ga > gb else b
+            out.append(f"❗️ — Победа {esc(team_name(win))}")
+        out.append("")
+    return "\n".join(out).strip()
+
+
+def scores_kb():
+    ts = tours_with_results()
+    rows, row = [], []
+    for t in ts:
+        row.append(Btn(f"{t + 1} тур", callback_data=f"sct:{t}"))
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([BACK])
+    return Kb(rows)
+
+
 # ---------- клавиатуры ----------
 MENU_TEXT = "<b>Меню</b>"
 BACK = Btn("⬅️ Назад", callback_data="menu")
@@ -358,13 +399,19 @@ BACK = Btn("⬅️ Назад", callback_data="menu")
 def main_menu(uid):
     # обычные пользователи видят только таблицу
     if not is_allowed(uid):
-        return Kb([[Btn("📊 Таблица", callback_data="table")]])
+        return Kb(
+            [
+                [Btn("⚽ Счёт матчей", callback_data="scores")],
+                [Btn("📊 Таблица", callback_data="table")],
+            ]
+        )
 
     rows = [
         [Btn("🏆 Команды (слоты)", callback_data="teams")],
         [Btn(f"🔢 Количество туров: {db['tours']}", callback_data="tours")],
         [Btn("📅 Расписание", callback_data="sched")],
         [Btn("✅ Результаты матчей", callback_data="mark")],
+        [Btn("⚽ Счёт матчей", callback_data="scores")],
         [Btn("📊 Таблица", callback_data="table")],
     ]
     if is_owner(uid):
@@ -477,7 +524,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ud = context.user_data
 
     # обычным пользователям доступны только меню и таблица
-    if not is_allowed(uid) and data not in ("menu", "table"):
+    public = data in ("menu", "table", "scores") or data.startswith("sct:")
+    if not is_allowed(uid) and not public:
         await show(update, MENU_TEXT, main_menu(uid))
         return
 
@@ -609,6 +657,22 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         save()
         ud.pop("pending", None)
         await show(update, tour_prompt(t), mark_kb(t))
+
+    elif data == "scores":
+        ud.pop("pending", None)
+        if not tours_with_results():
+            await show(update, "⚽ Счёт матчей\n\nПока нет внесённых результатов.", Kb([[BACK]]))
+        else:
+            await show(update, "<b>⚽ Счёт матчей</b>\nВыбери тур:", scores_kb())
+
+    elif data.startswith("sct:"):
+        t = int(data.split(":")[1])
+        ud.pop("pending", None)
+        await show(
+            update,
+            tour_scores_text(t),
+            Kb([[Btn("⬅️ К турам", callback_data="scores")], [BACK]]),
+        )
 
     elif data == "admin" and is_owner(uid):
         ud.pop("pending", None)
