@@ -1,4 +1,4 @@
-import asyncio
+import copy
 import html
 import json
 import logging
@@ -6,7 +6,6 @@ import os
 import re
 import threading
 import urllib.request
-from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -72,13 +71,10 @@ OWNER_ID = int(os.environ.get("OWNER_ID") or os.environ.get("OWNER") or 0)
 if not TOKEN or not OWNER_ID:
     raise SystemExit("Заполни BOT_TOKEN и OWNER_ID в .env")
 
-# проверка переходов
-CHANNEL = os.environ.get("TRANSFER_CHANNEL") or "TransferMarket_SLS"
-MATCH_START = os.environ.get("MATCH_START") or "18:30"
-WINDOW_MIN = int(os.environ.get("TRANSFER_WINDOW_MIN") or 20)
-TZ_OFFSET = float(os.environ.get("MATCH_TZ_OFFSET") or 3)  # 3 = МСК
-TZ = timezone(timedelta(hours=TZ_OFFSET))
-MAX_PAGES = 8
+# облачная копия данных (необязательно): секретный Gist на GitHub
+GIST_TOKEN = os.environ.get("GIST_TOKEN") or ""
+GIST_ID = os.environ.get("GIST_ID") or ""
+GIST_FILE = "tournament.json"
 
 # ---------- хранилище ----------
 DEFAULT_DB = {
@@ -89,18 +85,106 @@ DEFAULT_DB = {
     "played": {},  # "тур:a:b" -> True (старые отметки без счёта)
     "results": {},  # "тур:a:b" -> [голы a, голы b]
 }
-db = dict(DEFAULT_DB)
+
+
+def _gist_request(method, payload=None):
+    req = urllib.request.Request(
+        f"https://api.github.com/gists/{GIST_ID}",
+        data=json.dumps(payload).encode("utf-8") if payload is not None else None,
+        method=method,
+        headers={
+            "Authorization": f"Bearer {GIST_TOKEN}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "heronesbot",
+            "Content-Type": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def gist_load():
+    """Достаёт сохранённые данные из Gist. Возвращает dict или None."""
+    if not (GIST_TOKEN and GIST_ID):
+        return None
+    try:
+        files = _gist_request("GET").get("files", {})
+        f = files.get(GIST_FILE)
+        if f and f.get("content"):
+            return json.loads(f["content"])
+    except Exception:
+        logging.exception("Не удалось загрузить данные из Gist")
+    return None
+
+
+_gist_lock = threading.Lock()
+_gist_pending = {"data": None}
+
+
+def _gist_worker():
+    while True:
+        with _gist_lock:
+            data = _gist_pending["data"]
+            _gist_pending["data"] = None
+        if data is None:
+            return
+        try:
+            _gist_request("PATCH", {"files": {GIST_FILE: {"content": data}}})
+        except Exception:
+            logging.exception("Не удалось сохранить данные в Gist")
+
+
+_gist_thread = {"t": None}
+
+
+def gist_save(data):
+    if not (GIST_TOKEN and GIST_ID):
+        return
+    with _gist_lock:
+        _gist_pending["data"] = data  # всегда отправляем самую свежую версию
+        t = _gist_thread["t"]
+        if t and t.is_alive():
+            return
+        t = threading.Thread(target=_gist_worker, daemon=True)
+        _gist_thread["t"] = t
+        t.start()
+
+
+def apply_data(data):
+    """Подставляет загруженные данные в db, не теряя значения по умолчанию."""
+    fresh = copy.deepcopy(DEFAULT_DB)
+    fresh.update(data)
+    teams = list(fresh.get("teams") or [])[:SLOTS]
+    teams += [None] * (SLOTS - len(teams))
+    fresh["teams"] = teams
+    db.clear()
+    db.update(fresh)
+
+
+db = copy.deepcopy(DEFAULT_DB)
+_loaded = None
 if DB_FILE.exists():
     try:
-        db.update(json.loads(DB_FILE.read_text(encoding="utf-8")))
+        _loaded = json.loads(DB_FILE.read_text(encoding="utf-8"))
     except Exception:
         logging.exception("Не удалось прочитать tournament.json")
-db.setdefault("results", {})
-db.setdefault("played", {})
+if _loaded is None:
+    # файла нет (например, после обновления на Render) -> берём копию из Gist
+    _loaded = gist_load()
+    if _loaded:
+        logging.info("Данные восстановлены из Gist")
+if _loaded:
+    apply_data(_loaded)
+
+
+def dump():
+    return json.dumps(db, ensure_ascii=False, indent=2)
 
 
 def save():
-    DB_FILE.write_text(json.dumps(db, ensure_ascii=False, indent=2), encoding="utf-8")
+    data = dump()
+    DB_FILE.write_text(data, encoding="utf-8")
+    gist_save(data)
 
 
 # ---------- утилиты ----------
@@ -266,122 +350,6 @@ def table_text():
     )
 
 
-# ---------- проверка переходов (канал переходов) ----------
-MSG_SPLIT = re.compile(r'<div class="tgme_widget_message_wrap')
-TEXT_RE = re.compile(r'class="tgme_widget_message_text js-message_text"[^>]*>(.*?)</div>', re.S)
-DATE_RE = re.compile(r'class="tgme_widget_message_date"[^>]*>\s*<time[^>]*datetime="([^"]+)"', re.S)
-POST_RE = re.compile(r'data-post="[^"/]+/(\d+)"')
-
-
-def html_to_text(s):
-    s = re.sub(r"<br\s*/?>", "\n", s)
-    s = re.sub(r"<[^>]+>", "", s)
-    return html.unescape(s).strip()
-
-
-def norm(s):
-    return re.sub(r"[\s_]+", " ", s).strip().lower()
-
-
-def match_window():
-    """Окно: [старт - 20 мин; старт) для последнего уже наступившего старта матчей."""
-    hh, mm = map(int, MATCH_START.split(":"))
-    now = datetime.now(TZ)
-    start = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-    if start > now:
-        start -= timedelta(days=1)
-    return start - timedelta(minutes=WINDOW_MIN), start
-
-
-def fetch_page(before=None):
-    url = f"https://t.me/s/{CHANNEL}" + (f"?before={before}" if before else "")
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        page = r.read().decode("utf-8", "replace")
-    msgs = []
-    for chunk in MSG_SPLIT.split(page)[1:]:
-        pm, dm = POST_RE.search(chunk), DATE_RE.search(chunk)
-        if not pm or not dm:
-            continue
-        tm = TEXT_RE.search(chunk)
-        msgs.append(
-            {
-                "id": int(pm.group(1)),
-                "time": datetime.fromisoformat(dm.group(1)).astimezone(TZ),
-                "text": html_to_text(tm.group(1)) if tm else "",
-            }
-        )
-    return msgs
-
-
-def fetch_posts(start, end):
-    found, seen, before = [], set(), None
-    for _ in range(MAX_PAGES):
-        msgs = fetch_page(before)
-        if not msgs:
-            break
-        for m in msgs:
-            if m["id"] not in seen and start <= m["time"] < end:
-                seen.add(m["id"])
-                found.append(m)
-        oldest = min(msgs, key=lambda m: m["id"])
-        if oldest["time"] < start:
-            break
-        before = oldest["id"]
-    found.sort(key=lambda m: m["time"])
-    return found
-
-
-def parse_transfer(text):
-    """'ник (@юзер) - Свободный агент ➡️ Клуб (1 основа)' -> (строка, клуб-назначения)"""
-    for line in text.splitlines():
-        if "➡" in line:
-            left, right = line.split("➡", 1)
-            right = right.lstrip("\ufe0f ").strip()
-            dest = re.sub(r"\s*\(.*?\)\s*$", "", right)
-            return left.replace("💠", "").strip() + " ➡️ " + right, dest
-    return None
-
-
-def same_team(dest, team):
-    a, b = norm(dest), norm(team)
-    if not a or not b:
-        return False
-    return a == b or (min(len(a), len(b)) >= 3 and (a in b or b in a))
-
-
-def transfers_report(t, i):
-    a, b = pairings(t)[i]
-    start, end = match_window()
-    posts = fetch_posts(start, end)
-    parsed = []
-    for m in posts:
-        tr = parse_transfer(m["text"])
-        if tr:
-            parsed.append((m, tr))
-
-    sign = f"{TZ_OFFSET:+g}"
-    out = [
-        f"<b>{t + 1} тур: {esc(team_name(a))} — {esc(team_name(b))}</b>",
-        f"Переходы за {WINDOW_MIN} мин до старта: {start:%d.%m %H:%M}–{end:%H:%M} (UTC{sign})",
-        "",
-    ]
-    for team in (a, b):
-        name = team_name(team)
-        hits = [(m, tr) for m, tr in parsed if same_team(tr[1], name)]
-        out.append(f"<b>В «{esc(name)}»:</b>")
-        if hits:
-            for m, (line, _) in hits:
-                link = f"https://t.me/{CHANNEL}/{m['id']}"
-                out.append(f"• {m['time']:%H:%M} — {esc(line)} (<a href=\"{link}\">пост</a>)")
-        else:
-            out.append("— нет переходов")
-        out.append("")
-    if not parsed:
-        out.append("В этом окне в канале нет постов о переходах.")
-    return "\n".join(out)[:3900]
-
-
 # ---------- клавиатуры ----------
 MENU_TEXT = "<b>Меню</b>"
 BACK = Btn("⬅️ Назад", callback_data="menu")
@@ -397,7 +365,6 @@ def main_menu(uid):
         [Btn(f"🔢 Количество туров: {db['tours']}", callback_data="tours")],
         [Btn("📅 Расписание", callback_data="sched")],
         [Btn("✅ Результаты матчей", callback_data="mark")],
-        [Btn("🔄 Проверка переходов", callback_data="tf")],
         [Btn("📊 Таблица", callback_data="table")],
     ]
     if is_owner(uid):
@@ -432,21 +399,6 @@ def mark_kb(t):
 
 def tour_prompt(t):
     return f"<b>{t + 1} тур</b> — нажми на матч, чтобы внести или изменить счёт:"
-
-
-def tf_prompt(t):
-    return f"<b>{t + 1} тур</b> — выбери матч для проверки переходов:"
-
-
-def tf_kb(t):
-    rows = []
-    for i, (a, b) in enumerate(pairings(t)):
-        mark = "✅" if is_played(pkey(t, a, b)) else "⬜️"
-        rows.append(
-            [Btn(f"{mark} {team_name(a)} — {team_name(b)}", callback_data=f"tfm:{t}:{i}")]
-        )
-    rows.append([Btn("🔢 Другой тур", callback_data="tf"), BACK])
-    return Kb(rows)
 
 
 def match_text(t, i):
@@ -658,39 +610,6 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ud.pop("pending", None)
         await show(update, tour_prompt(t), mark_kb(t))
 
-    # --- проверка переходов ---
-    elif data == "tf":
-        if not all_filled():
-            await show(update, "Сначала заполни все 8 слотов команд.", need_teams_kb())
-            return
-        ud["pending"] = {"type": "tfTour"}
-        await show(
-            update,
-            f"🔄 <b>Проверка переходов</b>\nНапиши номер тура (1–{db['tours']}):",
-            Kb([[BACK]]),
-        )
-
-    elif data.startswith("tft:"):
-        t = int(data.split(":")[1])
-        ud.pop("pending", None)
-        await show(update, tf_prompt(t), tf_kb(t))
-
-    elif data.startswith("tfm:"):
-        _, t, i = data.split(":")
-        t, i = int(t), int(i)
-        ud.pop("pending", None)
-        await show(update, "⏳ Проверяю канал переходов…")
-        try:
-            text = await asyncio.to_thread(transfers_report, t, i)
-        except Exception:
-            logging.exception("Ошибка проверки переходов")
-            text = "Не удалось получить посты из канала. Попробуй ещё раз позже."
-        await show(
-            update,
-            text,
-            Kb([[Btn("⬅️ К туру", callback_data=f"tft:{t}")], [BACK]]),
-        )
-
     elif data == "admin" and is_owner(uid):
         ud.pop("pending", None)
         await show(update, admin_text(), admin_kb())
@@ -772,18 +691,6 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=mark_kb(n - 1),
         )
 
-    elif p["type"] == "tfTour":
-        if not text.isdigit() or not (1 <= int(text) <= db["tours"]):
-            await reply(f"Нужно число от 1 до {db['tours']}:")
-            return
-        n = int(text)
-        ud.pop("pending", None)
-        await reply(
-            tf_prompt(n - 1),
-            parse_mode=ParseMode.HTML,
-            reply_markup=tf_kb(n - 1),
-        )
-
     elif p["type"] == "score":
         m = SCORE_RE.match(text)
         if not m:
@@ -823,6 +730,37 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode=ParseMode.HTML,
             reply_markup=admin_kb(),
         )
+
+
+async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update.effective_user.id):
+        return
+    await update.effective_chat.send_document(
+        document=dump().encode("utf-8"),
+        filename="tournament.json",
+        caption="Копия данных. Чтобы восстановить, отправь этот файл боту.",
+    )
+
+
+async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Владелец присылает tournament.json -> данные восстанавливаются."""
+    if not is_owner(update.effective_user.id):
+        return
+    doc = update.message.document
+    if not doc.file_name or not doc.file_name.lower().endswith(".json") or doc.file_size > 1_000_000:
+        return
+    try:
+        f = await doc.get_file()
+        data = json.loads(bytes(await f.download_as_bytearray()).decode("utf-8-sig"))
+        if not isinstance(data, dict) or "teams" not in data:
+            raise ValueError("нет поля teams")
+        apply_data(data)
+        save()
+    except Exception:
+        logging.exception("Не удалось восстановить данные из файла")
+        await update.message.reply_text("Не получилось прочитать файл. Нужен tournament.json от этого бота.")
+        return
+    await update.message.reply_text("✅ Данные восстановлены: команды, туры и результаты.")
 
 
 async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
@@ -866,7 +804,9 @@ def main():
     )
     app.add_handler(TypeHandler(Update, gate), group=-1)
     app.add_handler(CommandHandler(["start", "menu"], cmd_start))
+    app.add_handler(CommandHandler("backup", cmd_backup))
     app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_error_handler(on_error)
     logging.info("Бот запущен")
